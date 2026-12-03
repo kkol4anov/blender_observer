@@ -4,6 +4,9 @@ import os
 import shutil
 import subprocess
 import uuid
+import tempfile
+import time
+import hashlib
 from collections import Counter
 from pathlib import Path
 from .paths import canonical, resolve, path_key
@@ -103,7 +106,7 @@ def read_rows(path):
     return rows[1:]
 
 
-def export_candidates(service, directory, progress=lambda s: None, cancelled=lambda: False):
+def export_candidates(service, directory, progress=lambda s: None, cancelled=lambda: False, on_created=lambda p: None):
     service.probe_targets(cancelled)
     if cancelled():
         raise RuntimeError('Экспорт отменён')
@@ -126,21 +129,21 @@ def export_candidates(service, directory, progress=lambda s: None, cancelled=lam
         path = stem.with_suffix('.xlsx')
         try:
             write_rows(path, rows)
+            on_created(path)
             subprocess.Popen([excel, str(path)])
-            service.store.set_setting('exchange_path', path)
             service.store.log('INFO', f'Открыт Excel: {path}; строк: {len(rows)}')
-            return str(path), 'excel', f'Открыт Excel: {path}. Сохраните файл и нажмите «Загрузить правки». '
+            return str(path), 'excel', f'Открыт временный XLSX: {path}. Сохраните — правки загрузятся автоматически.'
         except (OSError, ImportError) as exc:
             reason = f'Excel/XLSX недоступен ({exc}). '
     path = stem.with_suffix('.csv')
     write_rows(path, rows)
-    service.store.set_setting('exchange_path', path)
+    on_created(path)
     service.store.log('INFO', f'{reason}Подготовлен CSV: {path}; строк: {len(rows)}')
-    return str(path), 'csv', f'{reason}CSV: {path}. Сохраните изменения и нажмите «Загрузить правки».'
+    return str(path), 'csv', f'{reason}Временный CSV: {path}. Сохраните — правки загрузятся автоматически.'
 
 
-def import_edits(service, path, progress=lambda s: None, cancelled=lambda: False):
-    rows = read_rows(path)
+def import_edits(service, path, progress=lambda s: None, cancelled=lambda: False, rows=None):
+    rows = read_rows(path) if rows is None else rows
     counts = Counter(row[0] for row in rows if row)
     added = skipped = errors = 0
     for number, row in enumerate(rows, 2):
@@ -171,6 +174,8 @@ def import_edits(service, path, progress=lambda s: None, cancelled=lambda: False
             if queued and queued[0]['new_target'] not in (saved['initial_new'], target):
                 raise ValueError('Задание изменено после экспорта; выгрузите новый файл')
             service.queue(owner, raw, target)
+            with service.store.connect() as db:
+                db.execute('UPDATE exchange_rows SET initial_new=? WHERE token=?', (target, token))
             added += 1
         except Exception as exc:
             errors += 1
@@ -179,3 +184,69 @@ def import_edits(service, path, progress=lambda s: None, cancelled=lambda: False
     message = f'Загрузка правок: добавлено {added}; пустых пропущено {skipped}; ошибок {errors}. Файлы .blend ещё не изменены.'
     service.store.log('INFO', message)
     return message
+
+
+class TemporaryEdits:
+    """Session-scoped files. Debounce Excel atomic saves and retry temporarily locked files."""
+    def __init__(self, service):
+        self.service = service
+        self.temp = tempfile.TemporaryDirectory(prefix='BlenderObserver-edit-')
+        self.directory = Path(self.temp.name)
+        self.files = {}
+
+    @staticmethod
+    def stamp(path):
+        stat = Path(path).stat()
+        return stat.st_mtime_ns, stat.st_size
+
+    def watch(self, path):
+        path = str(path)
+        self.files[path] = dict(accepted=self.stamp(path), observed=self.stamp(path), since=time.monotonic(),
+                                digest=hashlib.sha256(Path(path).read_bytes()).digest(), failures=0)
+
+    def due(self, force=False):
+        ready = []
+        now = time.monotonic()
+        for path, state in self.files.items():
+            try:
+                stamp = self.stamp(path)
+            except OSError:
+                continue  # Excel may temporarily remove a file while replacing it.
+            if stamp == state['accepted']:
+                continue
+            if stamp != state['observed']:
+                state.update(observed=stamp, since=now, failures=0)
+            if force or now - state['since'] >= 1.5:
+                ready.append(path)
+        return ready
+
+    def process(self, paths, progress=lambda s: None, cancelled=lambda: False):
+        messages = []
+        for path in paths:
+            if cancelled():
+                break
+            state = self.files[path]
+            try:
+                before = self.stamp(path)
+                digest = hashlib.sha256(Path(path).read_bytes()).digest()
+                if digest != state['digest']:
+                    rows = read_rows(path)
+                    if self.stamp(path) != before:
+                        continue
+                    messages.append(import_edits(self.service, path, progress, cancelled, rows))
+                if self.stamp(path) != before:
+                    continue
+                state.update(accepted=before, digest=digest, failures=0)
+            except Exception as exc:
+                state['failures'] += 1
+                state['since'] = time.monotonic()
+                if state['failures'] == 1:
+                    self.service.store.log('WARNING', f'Не удалось прочитать сохранённые правки; повторим: {exc}')
+                if state['failures'] >= 10:
+                    state['accepted'] = state['observed']
+                    self.service.store.log('ERROR', f'Закройте редактор, исправьте файл и сохраните повторно: {path}: {exc}')
+        return '\n'.join(messages) or 'Ожидание сохранения правок в редакторе.'
+
+    def close(self):
+        self.temp.cleanup()
+        self.files.clear()

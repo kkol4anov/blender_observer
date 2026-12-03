@@ -14,8 +14,8 @@ from .storage import Store
 from .service import Service
 from .monitor import Monitor
 from .paths import display_link
-from .exchange import export_candidates, import_edits
-
+from .exchange import export_candidates, TemporaryEdits
+from . import __version__
 
 class Worker(QObject):
     progress = Signal(str)
@@ -42,6 +42,8 @@ class Window(QMainWindow):
         super().__init__()
         self.store = Store(database)
         self.service = Service(self.store)
+        self.service.sync_candidates()
+        self.edits = TemporaryEdits(self.service)
         self.monitor = Monitor()
         self.thread = None
         self.journal_id = -1
@@ -50,7 +52,7 @@ class Window(QMainWindow):
         self.pending_events = []
         self.last_event = self.first_event = 0
         self.last_reconcile = time.monotonic()
-        self.setWindowTitle('Blender Observer 2.2.2 — Blendlib / SQLite')
+        self.setWindowTitle(f'Blender Observer {__version__}')
         self.resize(1250, 780)
         central = QWidget()
         self.setCentralWidget(central)
@@ -95,7 +97,7 @@ class Window(QMainWindow):
         layout.addWidget(self.tabs, 1)
         self.files = self.table(['Файл', 'Библиотек', 'Ошибка'], 'Файлы')
         self.links = self.table(['Файл-владелец', 'Путь в .blend', 'Библиотека', 'Состояние'], 'Зависимости')
-        self.repairs = self.table(['ID', 'Файл-владелец', 'Путь в .blend', 'Прежняя библиотека', 'Новая библиотека', 'Ошибка'], 'Исправления')
+        self.repairs = self.table(['ID', 'Файл-владелец', 'Путь в .blend', 'Прежняя библиотека', 'Новая библиотека', 'Причина / ошибка'], 'Исправления')
         self.journal = self.table(['Время', 'Уровень', 'Сообщение'], 'Журнал')
         self.tabs.currentChanged.connect(self.filter_rows)
         self.files.itemSelectionChanged.connect(self.show_file_links)
@@ -107,7 +109,7 @@ class Window(QMainWindow):
         layout.addWidget(self.cell_details)
         actions = QHBoxLayout()
         self.target_button = QPushButton('Назначить библиотеку…')
-        self.apply_button = QPushButton('Применить выбранные исправления')
+        self.apply_button = QPushButton('Применить исправления')
         self.remove_button = QPushButton('Убрать выбранные задания')
         self.relative_button = QPushButton('Сделать пути относительными')
         for w in (self.target_button, self.apply_button, self.remove_button, self.relative_button):
@@ -119,13 +121,10 @@ class Window(QMainWindow):
         self.relative_button.clicked.connect(self.queue_relative)
         exchange_actions = QHBoxLayout()
         self.edit_paths_button = QPushButton('Редактировать пути в Excel / CSV')
-        self.load_edits_button = QPushButton('Загрузить правки…')
         exchange_actions.addWidget(self.edit_paths_button)
-        exchange_actions.addWidget(self.load_edits_button)
         exchange_actions.addStretch()
         layout.addLayout(exchange_actions)
         self.edit_paths_button.clicked.connect(self.edit_paths)
-        self.load_edits_button.clicked.connect(self.load_edits)
         self.status = QLabel('Готово. Выберите папку и запустите индексацию.')
         layout.addWidget(self.status)
         self.bar = QProgressBar()
@@ -136,7 +135,7 @@ class Window(QMainWindow):
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.details)
         self.mutators = [self.choose, self.scan_button, self.full_button, self.watch_button,
-                         self.polling, self.target_button, self.apply_button, self.remove_button, self.relative_button, self.edit_paths_button, self.load_edits_button]
+                         self.polling, self.target_button, self.apply_button, self.remove_button, self.relative_button, self.edit_paths_button]
         self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), self)
         menu = QMenu(self)
         show = QAction('Показать Blender Observer', self)
@@ -217,6 +216,7 @@ class Window(QMainWindow):
             self.filter_rows()
 
     def show_all_links(self):
+        self.files.clearSelection()
         self.load_links()
         self.tabs.setCurrentWidget(self.links)
         self.filter_rows()
@@ -225,6 +225,8 @@ class Window(QMainWindow):
         rows = self.selected(self.files)
         if len(rows) == 1:
             self.load_links(self.files.item(rows[0], 0).text())
+        else:
+            self.load_links()
 
     def filter_rows(self, *_):
         table = self.tabs.currentWidget()
@@ -280,6 +282,7 @@ class Window(QMainWindow):
         self.bar.setRange(0, 1)
         self.bar.setValue(1)
         self.links_owner = None
+        self.files.clearSelection()
         self.refresh()
 
     def report_error(self, message):
@@ -312,6 +315,10 @@ class Window(QMainWindow):
 
     def tick(self):
         self.refresh_journal()
+        if not self.thread:
+            edits = self.edits.due()
+            if edits:
+                self.launch(lambda p, c: self.edits.process(edits, p, c))
         events = self.monitor.drain()
         now = time.monotonic()
         if events:
@@ -361,13 +368,13 @@ class Window(QMainWindow):
             self.report_error(str(exc))
 
     def apply_selected(self):
-        ids = [int(self.repairs.item(r, 0).text()) for r in self.selected(self.repairs)]
-        if not ids:
-            QMessageBox.information(self, 'Исправления', 'Выберите задания на вкладке «Исправления».')
+        count = len(self.store.rows('SELECT id FROM repairs'))
+        if not count:
+            QMessageBox.information(self, 'Исправления', 'В очереди нет кандидатов на исправление.')
             return
-        if QMessageBox.question(self, 'Записать изменения?', f'Исправить выбранные ссылки: {len(ids)}?\nЗакройте эти файлы в Blender и остановите запись другими программами.\nПрямая запись в исходные файлы без резервных копий.') != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, 'Записать изменения?', f'Применить все готовые исправления из очереди ({count} строк)?\nНезаполненные и недоступные строки будут пропущены. Выделение и фильтр не ограничивают применение.\nЗакройте файлы в Blender. Прямая запись без резервных копий.') != QMessageBox.StandardButton.Yes:
             return
-        self.launch(lambda progress, cancel: self.service.apply(ids, progress, cancel))
+        self.launch(lambda progress, cancel: self.service.apply(None, progress, cancel))
 
     def remove_selected(self):
         ids = [int(self.repairs.item(r, 0).text()) for r in self.selected(self.repairs)]
@@ -386,15 +393,15 @@ class Window(QMainWindow):
         QApplication.clipboard().setText(text)
 
     def refresh_journal(self):
-        tail = self.store.rows('SELECT id,time,level,message FROM journal ORDER BY id DESC LIMIT 1')
+        rows = self.store.journal()
+        tail = rows[:1]
         latest = tuple(tail[0].values()) if tail else ()
         if latest == self.journal_id:
             return
         self.journal_id = latest
         scroll = self.journal.verticalScrollBar().value()
         first = not getattr(self.journal, '_columns_initialized', False)
-        self.fill(self.journal, [tuple(r.values()) for r in self.store.rows(
-            'SELECT time,level,message FROM journal ORDER BY id DESC LIMIT 1000')])
+        self.fill(self.journal, [(r['time'], r['level'], r['message']) for r in rows])
         if first:
             self.journal.setColumnWidth(0, 160)
             self.journal.setColumnWidth(1, 85)
@@ -411,9 +418,9 @@ class Window(QMainWindow):
             self.launch(lambda p, c: self.service.queue_relative(pairs))
 
     def edit_paths(self):
-        directory = Path(self.store.path).parent / 'exports'
+        directory = self.edits.directory
         def work(progress, cancel):
-            path, mode, message = export_candidates(self.service, directory, progress, cancel)
+            path, mode, message = export_candidates(self.service, directory, progress, cancel, self.edits.watch)
             self.external_ready.emit(path, mode, message)
             return message
         self.launch(work)
@@ -424,16 +431,22 @@ class Window(QMainWindow):
                 QMessageBox.information(self, 'CSV сохранён', f'Нет приложения для открытия CSV. Откройте файл вручную:\n{path}')
         self.status.setText(message)
 
-    def load_edits(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Сохранённый файл правок',
-            self.store.setting('exchange_path'), 'Файлы правок (*.xlsx *.csv)')
-        if path:
-            self.launch(lambda p, c: import_edits(self.service, path, p, c))
-
     def closeEvent(self, event):
         if self.thread:
             self.cancel.set()
             self.status.setText('Остановка… Дождитесь окончания текущего файла и закройте окно повторно.')
+            event.ignore()
+            return
+        pending = self.edits.due(force=True)
+        if pending:
+            self.launch(lambda p, c: self.edits.process(pending, p, c))
+            self.status.setText('Загружаются последние сохранённые правки. Закройте окно повторно после завершения.')
+            event.ignore()
+            return
+        try:
+            self.edits.close()
+        except OSError:
+            QMessageBox.information(self, 'Редактор открыт', 'Закройте временные XLSX/CSV в редакторе и повторите выход, чтобы удалить временные файлы.')
             event.ignore()
             return
         self.timer.stop()

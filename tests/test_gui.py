@@ -53,3 +53,28 @@ class GuiTests(unittest.TestCase):
             window.grab()  # Exercise delegate paint, not only data models.
             window.close()
             self.app.processEvents()
+
+    def test_selection_reset_and_apply_all_button(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QMessageBox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_blend(root / 'A.blend', ['//MissingA.blend'])
+            make_blend(root / 'B.blend', ['//MissingB.blend'])
+            window = Window(root / 'db.sqlite3')
+            window.service.scan(root)
+            window.refresh()
+            self.assertEqual(window.links.rowCount(), 2)
+            window.files.selectRow(0)
+            self.assertEqual(window.links.rowCount(), 1)
+            window.files.clearSelection()
+            self.assertEqual(window.links.rowCount(), 2)
+            self.assertIsNone(window.links_owner)
+            self.assertEqual(window.repairs.rowCount(), 2)
+            self.assertEqual(window.apply_button.text(), 'Применить исправления')
+            self.assertFalse(hasattr(window, 'load_edits_button'))
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes), patch.object(window, 'launch') as launch, patch.object(window.service, 'apply') as apply:
+                window.apply_selected()
+                launch.call_args.args[0](lambda _: None, lambda: False)
+                self.assertIsNone(apply.call_args.args[0])
+            window.close()

@@ -15,10 +15,11 @@ class Service:
         if previous and path_key(previous) == path_key(root):
             return
         with self.store.connect() as db:
-            for table in ('exchange_rows', 'repairs', 'links', 'target_status', 'files', 'journal'):
+            for table in ('exchange_rows', 'repairs', 'links', 'target_status', 'files'):
                 db.execute('DELETE FROM ' + table)
             db.execute("DELETE FROM settings WHERE key='exchange_path'")
             db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', ('indexed_root', root))
+        self.store.clear_journal()
         self.store.log('INFO', f'Активный корень: {root}. Данные прежних корней очищены.')
 
     def refresh_spelling(self, cancelled=lambda: False):
@@ -52,6 +53,15 @@ class Service:
             results.append((row['target'], int(os.path.isfile(row['target']))))
         with self.store.connect() as db:
             db.executemany('INSERT OR REPLACE INTO target_status VALUES(?,?)', results)
+        self.sync_candidates()
+
+    def sync_candidates(self):
+        candidates = self.candidates()
+        with self.store.connect() as db:
+            for row in candidates:
+                reason = row['reason'] if row['proposed'] else row['reason'] + '; укажите новый путь'
+                db.execute('INSERT OR IGNORE INTO repairs(owner,raw,old_target,new_target,error) VALUES(?,?,?,?,?)',
+                           (row['owner'], row['raw'], row['target'], row['proposed'], reason))
 
     def scan(self, root, progress=lambda text: None, cancelled=lambda: False, force=False):
         root = DiskSpelling()(root)
@@ -149,14 +159,15 @@ class Service:
             for link in links:
                 owner, raw, target = link['owner'], link['raw'], link['target']
                 job = jobs.get((owner, raw))
-                wanted = remap(job['new_target'] if job else target)
+                wanted = remap(job['new_target'] if job and job['new_target'] else target)
                 moved_owner = remap(owner)
                 if wanted != target or moved_owner != owner or job:
                     db.execute('INSERT INTO repairs(owner,raw,old_target,new_target) VALUES(?,?,?,?) ON CONFLICT(owner,raw) DO UPDATE SET new_target=excluded.new_target,error=\'\'',
                                (owner, raw, job['old_target'] if job else target, wanted))
             # Jobs can outlive a failed scan or deleted owner.
             for job in jobs.values():
-                db.execute('UPDATE repairs SET new_target=?,error=\'\' WHERE id=?', (remap(job['new_target']), job['id']))
+                if job['new_target']:
+                    db.execute('UPDATE repairs SET new_target=?,error=\'\' WHERE id=?', (remap(job['new_target']), job['id']))
             for src, dest in mapped:
                 db.execute('UPDATE files SET path=?,mtime_ns=NULL WHERE path=?', (dest, src))
             for row in list(db.execute('SELECT id,owner FROM repairs')):
@@ -209,12 +220,28 @@ class Service:
                 self.store.log('ERROR', f'{owner}: {exc}')
         return f'Добавлено заданий для относительных путей: {count}. Подробности в журнале.'
 
-    def apply(self, ids, progress=lambda text: None, cancelled=lambda: False):
-        selected = set(ids)
+    def apply(self, ids=None, progress=lambda text: None, cancelled=lambda: False):
+        selected = set(ids) if ids is not None else None
         groups = defaultdict(list)
+        skipped = 0
         for row in self.store.rows('SELECT * FROM repairs ORDER BY id'):
-            if row['id'] in selected:
-                groups[row['owner']].append(row)
+            if selected is not None and row['id'] not in selected:
+                continue
+            reason = ''
+            if not row['owner'] or not row['raw'] or not row['new_target']:
+                reason = 'Не заполнены все данные; укажите новый путь'
+            elif not os.path.isfile(row['owner']) or not os.path.isfile(row['new_target']):
+                reason = 'Файл-владелец или новая библиотека недоступны'
+            elif not row['new_target'].lower().endswith('.blend'):
+                reason = 'Новая библиотека должна быть файлом .blend'
+            elif not row['raw'].startswith('//') and path_key(row['old_target']) == path_key(row['new_target']) and not relative(row['new_target'], row['owner']).startswith('//'):
+                reason = 'Относительный путь между разными дисками невозможен'
+            if reason:
+                skipped += 1
+                with self.store.connect() as db:
+                    db.execute('UPDATE repairs SET error=? WHERE id=?', (reason, row['id']))
+                continue
+            groups[row['owner']].append(row)
         success = failed = 0
         for owner, jobs in groups.items():
             if cancelled():
@@ -238,4 +265,4 @@ class Service:
                     db.executemany('UPDATE repairs SET error=? WHERE id=?', ((str(exc), j['id']) for j in jobs))
                 self.store.log('ERROR', f'{owner}: {exc}')
         self.probe_targets(cancelled)
-        return f'Исправлено ссылок: {success}; ошибок: {failed}. Необработанные задания сохранены.'
+        return f'Исправлено ссылок: {success}; ошибок: {failed}; не готово: {skipped}. Необработанные задания сохранены.'
