@@ -15,7 +15,7 @@ from .service import Service
 from .monitor import Monitor
 from .paths import display_link
 from .exchange import export_candidates, TemporaryEdits
-
+from . import __version__
 
 class Worker(QObject):
     progress = Signal(str)
@@ -52,7 +52,7 @@ class Window(QMainWindow):
         self.pending_events = []
         self.last_event = self.first_event = 0
         self.last_reconcile = time.monotonic()
-        self.setWindowTitle('Blender Observer 2.3 — Blendlib / SQLite')
+        self.setWindowTitle(f'Blender Observer {__version__}')
         self.resize(1250, 780)
         central = QWidget()
         self.setCentralWidget(central)
