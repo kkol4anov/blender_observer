@@ -50,7 +50,7 @@ class Window(QMainWindow):
         self.pending_events = []
         self.last_event = self.first_event = 0
         self.last_reconcile = time.monotonic()
-        self.setWindowTitle('Blender Observer 2.2.1 — Blendlib / SQLite')
+        self.setWindowTitle('Blender Observer 2.2.2 — Blendlib / SQLite')
         self.resize(1250, 780)
         central = QWidget()
         self.setCentralWidget(central)
@@ -365,7 +365,7 @@ class Window(QMainWindow):
         if not ids:
             QMessageBox.information(self, 'Исправления', 'Выберите задания на вкладке «Исправления».')
             return
-        if QMessageBox.question(self, 'Записать изменения?', f'Исправить выбранные ссылки: {len(ids)}?\nЗакройте эти файлы в Blender и остановите запись другими программами.\nРядом с каждым изменяемым файлом будет сохранена копия .observer-….bak.') != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, 'Записать изменения?', f'Исправить выбранные ссылки: {len(ids)}?\nЗакройте эти файлы в Blender и остановите запись другими программами.\nПрямая запись в исходные файлы без резервных копий.') != QMessageBox.StandardButton.Yes:
             return
         self.launch(lambda progress, cancel: self.service.apply(ids, progress, cancel))
 

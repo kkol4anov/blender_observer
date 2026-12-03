@@ -29,48 +29,36 @@ class CoreTests(unittest.TestCase):
     def jobs(self):
         return self.store.rows('SELECT * FROM repairs')
 
-    def test_roundtrip_backup_unicode_and_gzip(self):
+    def test_direct_roundtrip_unicode_and_gzip(self):
         for compressed in (False, True):
             make_blend(self.owner, ['//library.blend'], compressed)
-            original = self.owner.read_bytes()
             target = make_blend(self.project / 'библиотека.blend')
-            backup = blend.repair(str(self.owner), {'//library.blend': str(target)})
-            self.assertEqual(Path(backup).read_bytes(), original)
+            blend.repair(str(self.owner), {'//library.blend': str(target)})
+            self.assertFalse(list(self.project.glob('*.bak')))
+            self.assertFalse(list(self.project.glob('.observer-*')))
             self.assertEqual(blend.read_libraries(self.owner), [('//библиотека.blend', str(target))])
             self.assertEqual(self.owner.read_bytes().startswith(b'\x1f\x8b'), compressed)
 
-    def test_sync_uses_writable_live_descriptor(self):
-        import builtins
-        import errno
-        original_open, original_sync = builtins.open, os.fsync
-        handles = {}
-        calls = []
-        def tracked_open(*args, **kwargs):
-            handle = original_open(*args, **kwargs)
-            handles[handle.fileno()] = handle
-            return handle
-        def windows_sync(fd):
-            handle = handles.get(fd)
-            if handle is None or handle.closed or not handle.writable():
-                raise OSError(errno.EBADF, 'Bad file descriptor')
-            calls.append(fd)
-            return original_sync(fd)
-        with patch('observer.blend.open', side_effect=tracked_open, create=True), patch('observer.blend.os.fsync', side_effect=windows_sync):
-            backup = blend.repair(str(self.owner), {'//library.blend': str(self.lib)})
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(Path(backup).is_file())
+    def test_save_receives_original_path_without_auxiliary_writes(self):
+        original_save = blend.BlendFile.save
+        paths = []
+        def save(bf, path):
+            paths.append(Path(path))
+            return original_save(bf, path)
+        with patch.object(blend.BlendFile, 'save', save), patch('os.fsync', side_effect=AssertionError('Unexpected fsync')), patch('tempfile.mkstemp', side_effect=AssertionError('Unexpected temporary file')), patch('shutil.copy2', side_effect=AssertionError('Unexpected backup')), patch('os.replace', side_effect=AssertionError('Unexpected replace')):
+            blend.repair(str(self.owner), {'//library.blend': str(self.lib)})
+        self.assertEqual(paths, [self.owner])
 
-    def test_sync_failure_preserves_source_and_queue(self):
-        import errno
+    def test_partial_direct_write_keeps_failed_job(self):
         self.scan()
-        new = make_blend(self.project / 'New.blend')
-        self.service.queue(str(self.owner), '//library.blend', new)
-        original = self.owner.read_bytes()
-        with patch('observer.blend.os.fsync', side_effect=OSError(errno.EBADF, 'Bad file descriptor')):
+        self.service.queue(str(self.owner), '//library.blend', self.lib)
+        def partial_write(bf, path):
+            Path(path).write_bytes(b'partial')
+            raise OSError('write interrupted')
+        with patch.object(blend.BlendFile, 'save', partial_write):
             self.service.apply([r['id'] for r in self.jobs()])
-        self.assertEqual(self.owner.read_bytes(), original)
-        self.assertIn('синхронизировать временный файл', self.jobs()[0]['error'])
-        self.assertFalse(list(self.project.glob('.observer-*')))
+        self.assertEqual(self.owner.read_bytes(), b'partial')
+        self.assertIn('write interrupted', self.jobs()[0]['error'])
         self.assertFalse(list(self.project.glob('*.bak')))
 
     def test_scan_incremental_and_no_duplicate_edges(self):
@@ -133,7 +121,7 @@ class CoreTests(unittest.TestCase):
         new = make_blend(self.project / 'new.blend')
         self.service.queue(str(self.owner), '//library.blend', new)
         original = self.owner.read_bytes()
-        with patch('observer.blend.os.replace', side_effect=PermissionError('locked')):
+        with patch.object(blend.BlendFile, 'save', side_effect=PermissionError('locked')):
             self.service.apply([j['id'] for j in self.jobs()])
         self.assertIn('locked', self.jobs()[0]['error'])
         self.assertEqual(self.owner.read_bytes(), original)
@@ -175,15 +163,13 @@ class CoreTests(unittest.TestCase):
     def test_sibling_not_in_root(self):
         self.assertFalse(within(str(self.project) + 'other/a.blend', self.project))
 
-    def test_source_changed_during_write(self):
-        original = blend.BlendFile.save
-        def change(bf, path):
-            original(bf, path)
-            self.owner.write_bytes(b'external change')
-        with patch.object(blend.BlendFile, 'save', change):
+    def test_source_changed_before_direct_write_is_refused(self):
+        original = self.owner.read_bytes()
+        stamp = blend.fingerprint(self.owner)
+        with patch('observer.blend.fingerprint', side_effect=[stamp, (0, 0)]):
             with self.assertRaises(RuntimeError):
                 blend.repair(str(self.owner), {'//library.blend': str(self.lib)})
-        self.assertEqual(self.owner.read_bytes(), b'external change')
+        self.assertEqual(self.owner.read_bytes(), original)
 
 
 if __name__ == '__main__':

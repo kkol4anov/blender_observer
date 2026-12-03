@@ -222,9 +222,9 @@ class Service:
             try:
                 progress(f'Исправление: {owner}')
                 self.store.log('INFO', f'Исправление: {owner}')
-                backup = blend.repair(owner, {j['raw']: j['new_target'] for j in jobs})
-                # Log disk success before updating index; if index update fails, backup remains.
-                self.store.log('INFO', f'Файл записан: {owner}; резервная копия: {backup}')
+                blend.repair(owner, {j['raw']: j['new_target'] for j in jobs})
+                # Log direct-write success before updating the index.
+                self.store.log('INFO', f'Файл записан напрямую: {owner}')
                 libs, stamp = blend.read_libraries(owner), fingerprint(owner)
                 with self.store.connect() as db:
                     db.execute('INSERT INTO files VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET path=excluded.path,mtime_ns=excluded.mtime_ns,size=excluded.size,error=excluded.error', (owner, *stamp, ''))
