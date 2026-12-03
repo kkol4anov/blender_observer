@@ -1,1 +1,1 @@
-Readme is available in russian only [[README_RU.md]]
+Readme is available in russian only [README_RU](./README_RU.md)
