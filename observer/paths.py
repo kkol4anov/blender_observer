@@ -3,7 +3,12 @@ import os
 
 
 def canonical(path):
-    return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path))))
+    return os.path.abspath(os.path.normpath(os.fspath(path)))
+
+
+def path_key(path):
+    """Case-insensitive identity on Windows only; never used for display or saving."""
+    return os.path.normcase(canonical(path))
 
 
 def resolve(raw, owner):
@@ -25,7 +30,7 @@ def relative(target, owner):
 
 def within(path, directory):
     try:
-        return os.path.commonpath([canonical(path), canonical(directory)]) == canonical(directory)
+        return os.path.commonpath([path_key(path), path_key(directory)]) == path_key(directory)
     except ValueError:
         return False
 

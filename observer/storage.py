@@ -1,27 +1,29 @@
 """SQLite owns the index, repair queue, preferences and operation journal."""
-import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from .paths import canonical, resolve
+from .paths import path_key
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS files(
- path TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER, error TEXT NOT NULL DEFAULT '');
+ path TEXT COLLATE PATH PRIMARY KEY, mtime_ns INTEGER, size INTEGER, error TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS links(
- owner TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE ON UPDATE CASCADE,
- raw TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(owner,raw));
+ owner TEXT COLLATE PATH NOT NULL REFERENCES files(path) ON DELETE CASCADE ON UPDATE CASCADE,
+ raw TEXT NOT NULL, target TEXT COLLATE PATH NOT NULL, PRIMARY KEY(owner,raw));
 CREATE INDEX IF NOT EXISTS links_target ON links(target);
-CREATE TABLE IF NOT EXISTS target_status(target TEXT PRIMARY KEY, available INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS target_status(target TEXT COLLATE PATH PRIMARY KEY, available INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS repairs(
- id INTEGER PRIMARY KEY, owner TEXT NOT NULL, raw TEXT NOT NULL,
- old_target TEXT NOT NULL, new_target TEXT NOT NULL,
+ id INTEGER PRIMARY KEY, owner TEXT COLLATE PATH NOT NULL, raw TEXT NOT NULL,
+ old_target TEXT COLLATE PATH NOT NULL, new_target TEXT COLLATE PATH NOT NULL,
  error TEXT NOT NULL DEFAULT '', UNIQUE(owner,raw));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS journal(
  id INTEGER PRIMARY KEY, time TEXT DEFAULT (datetime('now','localtime')),
  level TEXT NOT NULL, message TEXT NOT NULL);
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS exchange_rows(
+ token TEXT PRIMARY KEY, owner TEXT NOT NULL, raw TEXT NOT NULL,
+ target TEXT NOT NULL, initial_new TEXT NOT NULL, reason TEXT NOT NULL);
+PRAGMA user_version=2;
 '''
 
 
@@ -31,13 +33,41 @@ class Store:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise RuntimeError(f'Неподдерживаемая версия базы: {version}')
-            db.executescript(SCHEMA)
+            if version == 1:
+                # Preserve the old database before the one-time schema migration.
+                backup = sqlite3.connect(self.path + '.v1.bak')
+                try:
+                    db.backup(backup)
+                finally:
+                    backup.close()
+                snapshots = {name: [tuple(r) for r in db.execute('SELECT * FROM ' + name)]
+                             for name in ('files', 'links', 'repairs', 'target_status')}
+                db.execute('PRAGMA foreign_keys=OFF')
+                statements = ['BEGIN IMMEDIATE', 'DROP TABLE links', 'DROP TABLE files',
+                              'DROP TABLE repairs', 'DROP TABLE target_status']
+                try:
+                    db.executescript(';'.join(statements) + ';' + SCHEMA)
+                    for name, rows in snapshots.items():
+                        if rows:
+                            marks = ','.join('?' for _ in rows[0])
+                            db.executemany(f'INSERT INTO {name} VALUES({marks})', rows)
+                    # Force a reread so original library spelling can be recovered.
+                    db.execute('UPDATE files SET mtime_ns=NULL')
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+                finally:
+                    db.execute('PRAGMA foreign_keys=ON')
+            else:
+                db.executescript(SCHEMA)
 
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
+        db.create_collation('PATH', lambda a, b: (path_key(a) > path_key(b)) - (path_key(a) < path_key(b)))
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         try:
@@ -62,20 +92,3 @@ class Store:
         with self.connect() as db:
             db.execute('INSERT INTO journal(level,message) VALUES(?,?)', (level, message))
 
-    def import_legacy(self, path):
-        data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-        all_files = data.get('all_files')
-        if not isinstance(all_files, dict):
-            raise ValueError('Отсутствует словарь all_files')
-        # Legacy paths are platform specific. Import on the original Windows workstation.
-        with self.connect() as db:
-            if db.execute('SELECT 1 FROM files LIMIT 1').fetchone():
-                raise ValueError('Импорт разрешён только в пустую базу')
-            for owner, info in all_files.items():
-                owner = canonical(owner)
-                db.execute('INSERT OR IGNORE INTO files(path) VALUES(?)', (owner,))
-                for target in info.get('libraries', []):
-                    target = resolve(target, owner)
-                    db.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)', (owner, target, target))
-            # Fingerprints intentionally NULL: first scan must read real raw library paths.
-        self.log('INFO', f'Импортирован JSON: {path}. Требуется индексация перед исправлением.')
