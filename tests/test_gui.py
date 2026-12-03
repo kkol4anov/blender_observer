@@ -1,0 +1,53 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from PySide6.QtWidgets import QApplication
+from observer.gui import Window
+from tests.fixtures import make_blend
+
+
+class GuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_worker_tables_filter_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_blend(root / 'scene.blend', ['//missing.blend'])
+            window = Window(root / 'index.sqlite3')
+            window.root.setText(str(root))
+            window.show()
+            window.scan()
+            deadline = time.monotonic() + 10
+            while window.thread and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.01)
+            self.assertIsNone(window.thread)
+            self.assertEqual(window.files.rowCount(), 1)
+            window.files.selectRow(0)
+            window.show_all_links()
+            window.search.setText('missing')
+            self.assertFalse(window.links.isRowHidden(0))
+            self.assertIn('Не найдена', window.links.item(0, 3).text())
+            # Journal refresh is independent of the running operation.
+            window.store.log('INFO', 'Запись во время работы')
+            previous_thread = window.thread
+            window.thread = object()
+            window.tick()
+            window.thread = previous_thread
+            self.assertIn('Запись во время работы', window.journal.item(0, 2).text())
+            # Long paths wrap even without spaces; original text remains copyable.
+            window.links.setColumnWidth(0, 90)
+            window.links.resizeRowsToContents()
+            self.app.processEvents()
+            self.assertGreater(window.links.rowHeight(0), 28)
+            window.links.setCurrentCell(0, 0)
+            self.assertEqual(window.cell_details.toPlainText(), str(root / 'scene.blend'))
+            self.assertFalse(hasattr(window, 'import_button'))
+            window.grab()  # Exercise delegate paint, not only data models.
+            window.close()
+            self.app.processEvents()
