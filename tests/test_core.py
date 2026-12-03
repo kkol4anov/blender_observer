@@ -81,10 +81,15 @@ class CoreTests(unittest.TestCase):
 
     def test_folder_move(self):
         self.scan()
-        new = self.root / 'moved'
-        self.project.rename(new)
-        self.service.moved(self.project, new, True)
-        self.service.scan(new)
+        sub = self.project / 'original'
+        sub.mkdir()
+        self.owner.rename(sub / self.owner.name)
+        self.lib.rename(sub / self.lib.name)
+        self.scan()
+        new = self.project / 'moved'
+        sub.rename(new)
+        self.service.moved(sub, new, True)
+        self.service.scan(self.project)
         self.service.apply([j['id'] for j in self.jobs()])
         self.assertFalse(self.jobs())
         self.assertEqual(blend.read_libraries(new / 'scene.blend')[0][1], str(new / 'library.blend'))

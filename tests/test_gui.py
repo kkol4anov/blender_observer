@@ -40,11 +40,13 @@ class GuiTests(unittest.TestCase):
             window.tick()
             window.thread = previous_thread
             self.assertIn('Запись во время работы', window.journal.item(0, 2).text())
-            # Long paths wrap even without spaces; original text remains copyable.
+            # Single-line middle elision retains the complete model value.
             window.links.setColumnWidth(0, 90)
-            window.links.resizeRowsToContents()
             self.app.processEvents()
-            self.assertGreater(window.links.rowHeight(0), 28)
+            from PySide6.QtCore import Qt
+            self.assertEqual(window.links.rowHeight(0), 28)
+            self.assertFalse(window.links.wordWrap())
+            self.assertEqual(window.links.textElideMode(), Qt.TextElideMode.ElideMiddle)
             window.links.setCurrentCell(0, 0)
             self.assertEqual(window.cell_details.toPlainText(), str(root / 'scene.blend'))
             self.assertFalse(hasattr(window, 'import_button'))
