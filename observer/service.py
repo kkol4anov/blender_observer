@@ -2,15 +2,49 @@ import os
 import time
 from collections import defaultdict
 from . import blend
-from .paths import canonical, fingerprint, within, path_key, relative
+from .paths import canonical, fingerprint, within, path_key, relative, DiskSpelling
 
 
 class Service:
     def __init__(self, store):
         self.store = store
 
+    def select_scan_root(self, root):
+        """A successful start of a new root invalidates all previous project data."""
+        previous = self.store.setting('indexed_root')
+        if previous and path_key(previous) == path_key(root):
+            return
+        with self.store.connect() as db:
+            for table in ('exchange_rows', 'repairs', 'links', 'target_status', 'files', 'journal'):
+                db.execute('DELETE FROM ' + table)
+            db.execute("DELETE FROM settings WHERE key='exchange_path'")
+            db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', ('indexed_root', root))
+        self.store.log('INFO', f'Активный корень: {root}. Данные прежних корней очищены.')
+
+    def refresh_spelling(self, cancelled=lambda: False):
+        spelling = DiskSpelling()
+        # Refresh even cached files: old lowercase rows and case-only renames need no byte change.
+        for row in self.store.rows('SELECT path FROM files'):
+            if cancelled():
+                return
+            old, new = row['path'], spelling(row['path'])
+            if old != new:
+                with self.store.connect() as db:
+                    db.execute('UPDATE files SET path=? WHERE path=?', (new, old))
+                    db.execute('UPDATE links SET owner=? WHERE owner=?', (new, old))
+        for table, fields in (('links', ('target',)), ('repairs', ('owner', 'old_target', 'new_target'))):
+            for row in self.store.rows('SELECT rowid AS record_id,* FROM ' + table):
+                if cancelled():
+                    return
+                changed = {field: spelling(row[field]) for field in fields if row[field]}
+                changed = {field: value for field, value in changed.items() if value != row[field]}
+                if changed:
+                    with self.store.connect() as db:
+                        db.execute('UPDATE ' + table + ' SET ' + ','.join(f'{f}=?' for f in changed) + ' WHERE rowid=?', (*changed.values(), row['record_id']))
+
     def probe_targets(self, cancelled=lambda: False):
         # Filesystem probes run in worker, once per unique library (important on SMB).
+        self.refresh_spelling(cancelled)
         results = []
         for row in self.store.rows('SELECT DISTINCT target FROM links'):
             if cancelled():
@@ -20,9 +54,15 @@ class Service:
             db.executemany('INSERT OR REPLACE INTO target_status VALUES(?,?)', results)
 
     def scan(self, root, progress=lambda text: None, cancelled=lambda: False, force=False):
-        root = canonical(os.path.realpath(root))
+        root = DiskSpelling()(root)
         if not os.path.isdir(root):
             raise FileNotFoundError(root)
+        if cancelled():
+            return 'Индексация отменена до запуска; база не изменена.'
+        # Check that the selected root can actually be listed before clearing old data.
+        with os.scandir(root):
+            pass
+        self.select_scan_root(root)
         seen, directories, complete = set(), [root], True
         processed = skipped = errors = 0
         self.store.log('INFO', f'Начата индексация: {root}')
@@ -124,7 +164,7 @@ class Service:
         self.store.log('INFO', f'Перемещение: {old} → {new}')
 
     def queue(self, owner, raw, target):
-        target = canonical(os.path.realpath(target))
+        target = DiskSpelling()(target)
         if not os.path.isfile(target) or not target.lower().endswith('.blend'):
             raise ValueError('Выберите существующий файл .blend')
         with self.store.connect() as db:
@@ -182,9 +222,9 @@ class Service:
             try:
                 progress(f'Исправление: {owner}')
                 self.store.log('INFO', f'Исправление: {owner}')
-                backup = blend.repair(owner, {j['raw']: j['new_target'] for j in jobs})
-                # Log disk success before updating index; if index update fails, backup remains.
-                self.store.log('INFO', f'Файл записан: {owner}; резервная копия: {backup}')
+                blend.repair(owner, {j['raw']: j['new_target'] for j in jobs})
+                # Log direct-write success before updating the index.
+                self.store.log('INFO', f'Файл записан напрямую: {owner}')
                 libs, stamp = blend.read_libraries(owner), fingerprint(owner)
                 with self.store.connect() as db:
                     db.execute('INSERT INTO files VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET path=excluded.path,mtime_ns=excluded.mtime_ns,size=excluded.size,error=excluded.error', (owner, *stamp, ''))

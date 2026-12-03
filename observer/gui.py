@@ -2,17 +2,18 @@ import os
 import threading
 import time
 from pathlib import Path
-from PySide6.QtCore import Qt, QObject, QThread, Signal, QTimer, QUrl, QSize
-from PySide6.QtGui import QDesktopServices, QAction, QTextDocument, QTextOption, QKeySequence, QShortcut, QPalette
+from PySide6.QtCore import Qt, QObject, QThread, Signal, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
     QLineEdit, QFileDialog, QMessageBox, QTabWidget, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QHeaderView, QLabel, QProgressBar, QCheckBox, QSystemTrayIcon,
-    QMenu, QStyle, QPlainTextEdit, QStyledItemDelegate, QStyleOptionViewItem,
+    QMenu, QStyle, QPlainTextEdit,
 )
 from .storage import Store
 from .service import Service
 from .monitor import Monitor
+from .paths import display_link
 from .exchange import export_candidates, import_edits
 
 
@@ -35,44 +36,6 @@ class Worker(QObject):
             self.finished.emit()
 
 
-class PathDelegate(QStyledItemDelegate):
-    """Wrap even a single long path component; the model retains the exact text."""
-    def document(self, option):
-        doc = QTextDocument()
-        doc.setDocumentMargin(3)
-        doc.setDefaultFont(option.font)
-        text_option = QTextOption()
-        text_option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        doc.setDefaultTextOption(text_option)
-        doc.setPlainText(option.text)
-        doc.setTextWidth(max(20, option.rect.width()))
-        return doc
-
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        doc = self.document(opt)
-        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
-        opt.text = ''
-        style = opt.widget.style() if opt.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
-        painter.save()
-        painter.setClipRect(opt.rect)
-        painter.translate(opt.rect.topLeft())
-        context = doc.documentLayout().PaintContext()
-        role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
-        context.palette.setColor(QPalette.ColorRole.Text, opt.palette.color(role))
-        doc.documentLayout().draw(painter, context)
-        painter.restore()
-
-    def sizeHint(self, option, index):
-        opt = QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        opt.rect.setWidth(option.widget.columnWidth(index.column()))
-        doc = self.document(opt)
-        return QSize(int(doc.idealWidth()) + 6, max(28, int(doc.size().height()) + 4))
-
-
 class Window(QMainWindow):
     external_ready = Signal(str, str, str)
     def __init__(self, database):
@@ -87,7 +50,7 @@ class Window(QMainWindow):
         self.pending_events = []
         self.last_event = self.first_event = 0
         self.last_reconcile = time.monotonic()
-        self.setWindowTitle('Blender Observer 2.1 — Blendlib / SQLite')
+        self.setWindowTitle('Blender Observer 2.2.2 — Blendlib / SQLite')
         self.resize(1250, 780)
         central = QWidget()
         self.setCentralWidget(central)
@@ -203,15 +166,11 @@ class Window(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table.horizontalHeader().setStretchLastSection(True)
         table.setAlternatingRowColors(True)
-        table.setWordWrap(True)
-        table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        table.setItemDelegate(PathDelegate(table))
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         table.horizontalHeader().setMinimumSectionSize(65)
-        resize_timer = QTimer(table)
-        resize_timer.setSingleShot(True)
-        resize_timer.setInterval(150)
-        resize_timer.timeout.connect(table.resizeRowsToContents)
-        table.horizontalHeader().sectionResized.connect(lambda *_: resize_timer.start())
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        table.verticalHeader().setDefaultSectionSize(28)
         table.currentCellChanged.connect(lambda r, c, *_: self.show_cell(table, r, c))
         copy = QShortcut(QKeySequence.StandardKey.Copy, table)
         copy.activated.connect(lambda: self.copy_rows(table))
@@ -225,8 +184,10 @@ class Window(QMainWindow):
         table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             for j, value in enumerate(row):
-                item = QTableWidgetItem(str(value if value is not None else ''))
-                item.setToolTip(item.text())
+                display, original = value if isinstance(value, tuple) else (value, value)
+                item = QTableWidgetItem(str(display if display is not None else ''))
+                item.setData(Qt.ItemDataRole.UserRole, original)
+                item.setToolTip(item.text() + ('\nВнутри .blend: ' + original if original != display else ''))
                 table.setItem(i, j, item)
         table.setSortingEnabled(True)
         table.blockSignals(False)
@@ -234,13 +195,12 @@ class Window(QMainWindow):
             for j in range(table.columnCount()):
                 table.setColumnWidth(j, 280 if j else 300)
             table._columns_initialized = True
-        table.resizeRowsToContents()
 
     def refresh(self):
         self.fill(self.files, [(r['path'], r['n'], r['error']) for r in self.store.rows(
             'SELECT f.*,count(l.raw) n FROM files f LEFT JOIN links l ON f.path=l.owner GROUP BY f.path ORDER BY f.path')])
         self.load_links(self.links_owner)
-        self.fill(self.repairs, [tuple(r.values()) for r in self.store.rows('SELECT id,owner,raw,old_target,new_target,error FROM repairs ORDER BY id')])
+        self.fill(self.repairs, [(r['id'], r['owner'], (display_link(r['raw'], r['old_target'], r['owner']), r['raw']), r['old_target'], r['new_target'], r['error']) for r in self.store.rows('SELECT id,owner,raw,old_target,new_target,error FROM repairs ORDER BY id')])
         self.repairs.setColumnWidth(0, 55)
         self.refresh_journal()
         self.filter_rows()
@@ -251,7 +211,7 @@ class Window(QMainWindow):
         self.links_owner = owner
         if self.only_candidates.isChecked():
             rows = [r for r in rows if r['available'] == 0 or not r['raw'].startswith('//')]
-        self.fill(self.links, [(r['owner'], r['raw'], r['target'], states[r['available']] +
+        self.fill(self.links, [(r['owner'], (display_link(r['raw'], r['target'], r['owner']), r['raw']), r['target'], states[r['available']] +
             ('; абсолютный путь → кандидат' if not r['raw'].startswith('//') else '')) for r in rows])
         if self.tabs.currentWidget() == self.links:
             self.filter_rows()
@@ -286,6 +246,7 @@ class Window(QMainWindow):
             self.pending_events.clear()
             self.monitor.drain()
             self.watch_button.setText('Начать наблюдение')
+            self.links_owner = None
             self.root.setText(path)
             self.store.set_setting('root', path)
 
@@ -318,6 +279,7 @@ class Window(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.bar.setRange(0, 1)
         self.bar.setValue(1)
+        self.links_owner = None
         self.refresh()
 
     def report_error(self, message):
@@ -388,7 +350,7 @@ class Window(QMainWindow):
         try:
             for row in rows:
                 if table == self.links:
-                    self.service.queue(table.item(row, 0).text(), table.item(row, 1).text(), target)
+                    self.service.queue(table.item(row, 0).text(), table.item(row, 1).data(Qt.ItemDataRole.UserRole), target)
                 else:
                     with self.store.connect() as db:
                         from .paths import canonical
@@ -403,7 +365,7 @@ class Window(QMainWindow):
         if not ids:
             QMessageBox.information(self, 'Исправления', 'Выберите задания на вкладке «Исправления».')
             return
-        if QMessageBox.question(self, 'Записать изменения?', f'Исправить выбранные ссылки: {len(ids)}?\nЗакройте эти файлы в Blender и остановите запись другими программами.\nРядом с каждым изменяемым файлом будет сохранена копия .observer-….bak.') != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, 'Записать изменения?', f'Исправить выбранные ссылки: {len(ids)}?\nЗакройте эти файлы в Blender и остановите запись другими программами.\nПрямая запись в исходные файлы без резервных копий.') != QMessageBox.StandardButton.Yes:
             return
         self.launch(lambda progress, cancel: self.service.apply(ids, progress, cancel))
 
@@ -424,7 +386,8 @@ class Window(QMainWindow):
         QApplication.clipboard().setText(text)
 
     def refresh_journal(self):
-        latest = self.store.rows('SELECT coalesce(max(id),0) AS id FROM journal')[0]['id']
+        tail = self.store.rows('SELECT id,time,level,message FROM journal ORDER BY id DESC LIMIT 1')
+        latest = tuple(tail[0].values()) if tail else ()
         if latest == self.journal_id:
             return
         self.journal_id = latest
@@ -443,7 +406,7 @@ class Window(QMainWindow):
         if self.tabs.currentWidget() != self.links:
             QMessageBox.information(self, 'Относительные пути', 'Выберите строки во вкладке «Зависимости».')
             return
-        pairs = [(self.links.item(r, 0).text(), self.links.item(r, 1).text()) for r in self.selected(self.links)]
+        pairs = [(self.links.item(r, 0).text(), self.links.item(r, 1).data(Qt.ItemDataRole.UserRole)) for r in self.selected(self.links)]
         if pairs:
             self.launch(lambda p, c: self.service.queue_relative(pairs))
 

@@ -1,2 +1,2 @@
-"""Blender Observer 2.1."""
-__version__ = '2.1.0'
+"""Blender Observer 2.2.2."""
+__version__ = '2.2.2'

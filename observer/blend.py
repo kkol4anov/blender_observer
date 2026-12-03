@@ -1,11 +1,7 @@
 """The only module which reads/writes .blend content. Uses supplied Blendlib 1.4.4."""
-import os
-import shutil
-import tempfile
-import uuid
 from pathlib import Path
 from blendlib import BlendFile
-from .paths import fingerprint, relative, resolve
+from .paths import fingerprint, relative, resolve, path_key
 
 
 def read_libraries(path):
@@ -15,10 +11,10 @@ def read_libraries(path):
 
 
 def repair(path, replacements):
-    """replacements: raw stored path -> absolute destination. One atomic save per owner.
+    """Write directly to the original file via Blendlib, once per owner.
 
-    Returns backup path. Refuses changed input, missing mappings or invalid output.
-    The application must serialize its own writes; external Blender writes must be stopped.
+    No temporary file, backup, fsync or atomic replacement. A write failure can
+    damage the original. External writers must be stopped before calling this.
     """
     source = Path(path)
     if source.is_symlink():
@@ -29,37 +25,22 @@ def repair(path, replacements):
         if not Path(target).is_file():
             raise FileNotFoundError(f'Библиотека не найдена: {target}')
         expected[raw] = relative(target, path)
-    fd, temporary = tempfile.mkstemp(prefix='.observer-', suffix='.tmp', dir=source.parent)
-    os.close(fd)
-    backup = str(source) + '.observer-' + uuid.uuid4().hex + '.bak'
-    try:
-        with BlendFile.open(source, strict_279=True) as bf:
-            libs = bf.libraries
-            found = {lib.filepath for lib in libs}
-            absent = set(expected) - found
-            if absent:
-                raise ValueError(f'Ссылки изменились с момента индексации: {sorted(absent)}')
-            for lib in libs:
-                raw = lib.filepath
-                if raw in expected:
-                    lib.filepath = expected[raw]
-                    lib.abs_filepath = replacements[raw]
-            bf.save(temporary)
-        actual = read_libraries(temporary)
-        # Temporary file is in the same folder: relative paths have the same meaning.
-        for raw, target in replacements.items():
-            if (expected[raw], target) not in actual:
-                raise ValueError('Проверка записанного пути не пройдена')
-        with open(temporary, 'rb') as fh:
-            os.fsync(fh.fileno())
+    with BlendFile.open(source, strict_279=True) as bf:
+        libs = bf.libraries
+        found = {lib.filepath for lib in libs}
+        absent = set(expected) - found
+        if absent:
+            raise ValueError(f'Ссылки изменились с момента индексации: {sorted(absent)}')
+        for lib in libs:
+            raw = lib.filepath
+            if raw in expected:
+                lib.filepath = expected[raw]
+                lib.abs_filepath = replacements[raw]
         if fingerprint(source) != before:
             raise RuntimeError('Файл изменился во время обработки; повторите индексацию')
-        shutil.copy2(source, backup)
-        if fingerprint(source) != before:
-            raise RuntimeError('Файл изменился во время резервного копирования')
-        shutil.copymode(source, temporary)
-        os.replace(temporary, source)
-        return backup
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        bf.save(source)
+    # Read-back verification does not write or reopen a file for synchronization.
+    actual = {(raw, path_key(target)) for raw, target in read_libraries(source)}
+    for raw, target in replacements.items():
+        if (expected[raw], path_key(target)) not in actual:
+            raise ValueError('Проверка записанного пути не пройдена; файл уже был записан')
