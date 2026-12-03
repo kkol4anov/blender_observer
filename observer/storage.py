@@ -1,5 +1,8 @@
 """SQLite owns the index, repair queue, preferences and operation journal."""
 import sqlite3
+import threading
+from collections import deque
+from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
 from .paths import path_key
@@ -17,9 +20,7 @@ CREATE TABLE IF NOT EXISTS repairs(
  old_target TEXT COLLATE PATH NOT NULL, new_target TEXT COLLATE PATH NOT NULL,
  error TEXT NOT NULL DEFAULT '', UNIQUE(owner,raw));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS journal(
- id INTEGER PRIMARY KEY, time TEXT DEFAULT (datetime('now','localtime')),
- level TEXT NOT NULL, message TEXT NOT NULL);
+DROP TABLE IF EXISTS journal;
 CREATE TABLE IF NOT EXISTS exchange_rows(
  token TEXT PRIMARY KEY, owner TEXT NOT NULL, raw TEXT NOT NULL,
  target TEXT NOT NULL, initial_new TEXT NOT NULL, reason TEXT NOT NULL);
@@ -30,6 +31,9 @@ PRAGMA user_version=2;
 class Store:
     def __init__(self, path):
         self.path = str(path)
+        self._journal = deque(maxlen=1000)
+        self._log_lock = threading.Lock()
+        self._log_id = 0
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
@@ -63,6 +67,8 @@ class Store:
                     db.execute('PRAGMA foreign_keys=ON')
             else:
                 db.executescript(SCHEMA)
+            db.execute('DELETE FROM exchange_rows')
+            db.execute("DELETE FROM settings WHERE key='exchange_path'")
 
     @contextmanager
     def connect(self):
@@ -89,6 +95,15 @@ class Store:
             db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, str(value)))
 
     def log(self, level, message):
-        with self.connect() as db:
-            db.execute('INSERT INTO journal(level,message) VALUES(?,?)', (level, message))
+        with self._log_lock:
+            self._log_id += 1
+            self._journal.append(dict(id=self._log_id, time=datetime.now().strftime('%H:%M:%S.%f')[:-3], level=level, message=message))
+
+    def journal(self):
+        with self._log_lock:
+            return [dict(row) for row in reversed(self._journal)]
+
+    def clear_journal(self):
+        with self._log_lock:
+            self._journal.clear()
 

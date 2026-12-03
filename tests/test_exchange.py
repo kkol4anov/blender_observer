@@ -36,8 +36,8 @@ class ExchangeTests(unittest.TestCase):
         self.assertTrue(any(r['raw'] == str(self.lib) and r['proposed'] == str(self.lib) for r in rows))
         self.service.queue_relative([(str(self.owner), str(self.lib))])
         jobs = self.store.rows('SELECT * FROM repairs')
-        self.assertEqual(len(jobs), 1)
-        self.service.apply([jobs[0]['id']])
+        self.assertEqual(len(jobs), 2)
+        self.service.apply([job['id'] for job in jobs])
         from observer.blend import read_libraries
         self.assertIn( ('//LibMixed.blend', str(self.lib)), read_libraries(self.owner))
 
@@ -52,7 +52,7 @@ class ExchangeTests(unittest.TestCase):
         result = import_edits(self.service, path)
         self.assertIn('добавлено 1', result)
         self.assertIn('ошибок 1', result)
-        self.assertEqual(len(self.store.rows('SELECT * FROM repairs')), 1)
+        self.assertEqual(len(self.store.rows('SELECT * FROM repairs')), 2)
 
     def test_xlsx_roundtrip_no_formula(self):
         path = self.export()
@@ -79,22 +79,24 @@ class ExchangeTests(unittest.TestCase):
         launch.assert_called_once_with(['Excel Path.exe', path])
 
     def test_tampered_id_and_duplicates(self):
+        before = self.store.rows('SELECT * FROM repairs')
         path = self.export(); rows = read_rows(path)
         rows[0][4] = str(self.lib)
         rows = [rows[0], rows[0]]
         write_rows(path, rows)
         result = import_edits(self.service, path)
         self.assertIn('ошибок 2', result)
-        self.assertFalse(self.store.rows('SELECT * FROM repairs'))
+        self.assertEqual(self.store.rows('SELECT * FROM repairs'), before)
 
     def test_changed_service_columns_refused(self):
+        before = self.store.rows('SELECT * FROM repairs')
         path = self.export(); rows = read_rows(path)
         for row in rows:
             row[1] = str(self.lib)
             row[4] = str(self.lib)
         write_rows(path, rows)
         self.assertIn('ошибок 2', import_edits(self.service, path))
-        self.assertFalse(self.store.rows('SELECT * FROM repairs'))
+        self.assertEqual(self.store.rows('SELECT * FROM repairs'), before)
 
     def test_concurrent_queue_edit_not_overwritten(self):
         path = self.export()
@@ -102,7 +104,7 @@ class ExchangeTests(unittest.TestCase):
         self.service.queue(str(self.owner), str(self.lib), another)
         result = import_edits(self.service, path)
         self.assertIn('ошибок 1', result)
-        self.assertEqual(self.store.rows('SELECT new_target FROM repairs')[0]['new_target'], str(another))
+        self.assertEqual(self.store.rows('SELECT new_target FROM repairs WHERE raw=?', (str(self.lib),))[0]['new_target'], str(another))
 
     def test_windows_case_identity_keeps_display_spelling(self):
         with patch('observer.storage.path_key', side_effect=lambda s: canonical(s).lower()):

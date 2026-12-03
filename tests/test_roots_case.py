@@ -34,7 +34,7 @@ class RootsCaseTests(unittest.TestCase):
                 self.assertFalse(self.store.rows('SELECT * FROM ' + table))
             self.assertEqual(self.store.setting('exchange_path'), '')
             self.assertEqual(self.store.setting('indexed_root'), str(self.b))
-            self.assertFalse(any(str(self.a) in r['message'] for r in self.store.rows('SELECT message FROM journal')))
+            self.assertFalse(any(str(self.a) in r['message'] for r in self.store.journal()))
 
     def test_same_root_preserves_jobs(self):
         self.service.scan(self.a)
