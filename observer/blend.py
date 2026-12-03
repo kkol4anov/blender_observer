@@ -50,8 +50,14 @@ def repair(path, replacements):
         for raw, target in replacements.items():
             if (expected[raw], target) not in actual:
                 raise ValueError('Проверка записанного пути не пройдена')
-        with open(temporary, 'rb') as fh:
-            os.fsync(fh.fileno())
+        # Windows FlushFileBuffers/_commit requires a writable handle.
+        # Reopening as rb produced EBADF on Windows even though the file was valid.
+        try:
+            with open(temporary, 'r+b') as fh:
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            raise OSError(exc.errno, f'Не удалось синхронизировать временный файл перед заменой исходника: {exc}', temporary) from exc
         if fingerprint(source) != before:
             raise RuntimeError('Файл изменился во время обработки; повторите индексацию')
         shutil.copy2(source, backup)

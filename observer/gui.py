@@ -50,7 +50,7 @@ class Window(QMainWindow):
         self.pending_events = []
         self.last_event = self.first_event = 0
         self.last_reconcile = time.monotonic()
-        self.setWindowTitle('Blender Observer 2.2 — Blendlib / SQLite')
+        self.setWindowTitle('Blender Observer 2.2.1 — Blendlib / SQLite')
         self.resize(1250, 780)
         central = QWidget()
         self.setCentralWidget(central)

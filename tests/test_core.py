@@ -39,6 +39,40 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(blend.read_libraries(self.owner), [('//библиотека.blend', str(target))])
             self.assertEqual(self.owner.read_bytes().startswith(b'\x1f\x8b'), compressed)
 
+    def test_sync_uses_writable_live_descriptor(self):
+        import builtins
+        import errno
+        original_open, original_sync = builtins.open, os.fsync
+        handles = {}
+        calls = []
+        def tracked_open(*args, **kwargs):
+            handle = original_open(*args, **kwargs)
+            handles[handle.fileno()] = handle
+            return handle
+        def windows_sync(fd):
+            handle = handles.get(fd)
+            if handle is None or handle.closed or not handle.writable():
+                raise OSError(errno.EBADF, 'Bad file descriptor')
+            calls.append(fd)
+            return original_sync(fd)
+        with patch('observer.blend.open', side_effect=tracked_open, create=True), patch('observer.blend.os.fsync', side_effect=windows_sync):
+            backup = blend.repair(str(self.owner), {'//library.blend': str(self.lib)})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(Path(backup).is_file())
+
+    def test_sync_failure_preserves_source_and_queue(self):
+        import errno
+        self.scan()
+        new = make_blend(self.project / 'New.blend')
+        self.service.queue(str(self.owner), '//library.blend', new)
+        original = self.owner.read_bytes()
+        with patch('observer.blend.os.fsync', side_effect=OSError(errno.EBADF, 'Bad file descriptor')):
+            self.service.apply([r['id'] for r in self.jobs()])
+        self.assertEqual(self.owner.read_bytes(), original)
+        self.assertIn('синхронизировать временный файл', self.jobs()[0]['error'])
+        self.assertFalse(list(self.project.glob('.observer-*')))
+        self.assertFalse(list(self.project.glob('*.bak')))
+
     def test_scan_incremental_and_no_duplicate_edges(self):
         self.scan()
         with patch('observer.blend.read_libraries', side_effect=AssertionError('Should skip')):
